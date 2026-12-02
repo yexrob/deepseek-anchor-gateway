@@ -6,45 +6,52 @@
 #   ./start.sh [start|stop|restart|status]
 #
 # 行为:
-#   - 自动从 ~/.config/bingo/settings.json 读取 opencode-go 的 apiKey
-#   - 上游固定为 https://opencode.ai/zen/go
+#   - 配置从项目根目录 .env 读取（参考 .env.example）：
+#       ANCHOR_UPSTREAM_KEY  上游 API key（必填）
+#       ANCHOR_UPSTREAM_URL  上游端点根，缺省用 server.mjs 内置默认
+#       ANCHOR_PORT / ANCHOR_DEBUG 等其余变量也可放进 .env
+#   - 已存在的环境变量优先于 .env
 #   - 默认开启 ANCHOR_PROMOTE_AFTER_FIRST=1（首轮锚定后提升全量工具）
 #   - 用 pidfile 管理单实例（默认 ~/.local/run/deepseek-anchor-gateway.pid）
 #   - 日志追加到项目目录 gateway.log
-#
-# 环境变量覆盖:
-#   ANCHOR_UPSTREAM_KEY  显式指定 key（不指定则从 bingo 配置读）
-#   ANCHOR_PORT          端口（默认 8787）
-#   ANCHOR_DEBUG         设为 1 开启调试日志
 
 set -euo pipefail
 
 # ── 路径 ────────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER="${SCRIPT_DIR}/server.mjs"
+ENVFILE="${SCRIPT_DIR}/.env"
 LOGFILE="${SCRIPT_DIR}/gateway.log"
 RUNDIR="${XDG_RUNTIME_DIR:-${HOME}/.local/run}"
 PIDFILE="${RUNDIR}/deepseek-anchor-gateway.pid"
 
-DEFAULT_UPSTREAM="https://opencode.ai/zen/go"
 DEFAULT_PORT=8787
-BINGO_SETTINGS="${HOME}/.config/bingo/settings.json"
-BINGO_PROVIDER="opencode-go"
 
-# ── 从 bingo 配置读取 key ───────────────────────────────────────────────────
-read_bingo_key() {
-  python3 - "$@" <<'PY'
-import json, os, sys
-try:
-    cfg = json.load(open(os.path.expanduser("~/.config/bingo/settings.json")))
-    p = cfg.get("providers", {}).get("opencode-go", {})
-    key = p.get("apiKey", "")
-    if key:
-        print(key)
-except Exception:
-    sys.exit(1)
-PY
+# ── 加载 .env（已存在的环境变量优先，不覆盖）───────────────────────────────
+load_env() {
+  [ -f "$ENVFILE" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"      # 去行首空白
+    case "$line" in
+      '' | '#'*) continue ;;
+      export\ *) line="${line#export }" ;;
+    esac
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"         # 去 key 尾部空白
+    value="${value%$'\r'}"                       # 去 CRLF 行尾
+    case "$value" in
+      \"*\") value="${value#\"}"; value="${value%\"}" ;;
+      \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    esac
+    case "$key" in
+      '' | *[!A-Za-z0-9_]*) continue ;;          # 跳过空/非法变量名
+    esac
+    [ -n "${!key+x}" ] && continue               # 环境变量优先
+    export "$key=$value"
+  done <"$ENVFILE"
 }
+load_env
 
 # ── 子命令 ──────────────────────────────────────────────────────────────────
 is_running() {
@@ -59,33 +66,25 @@ cmd_start() {
 
   local key="${ANCHOR_UPSTREAM_KEY:-}"
   if [ -z "$key" ]; then
-    if [ -f "$BINGO_SETTINGS" ]; then
-      key="$(read_bingo_key)" || {
-        echo "✗ 无法从 ${BINGO_SETTINGS} 读取 ${BINGO_PROVIDER} 的 apiKey"
-        echo "  请用 ANCHOR_UPSTREAM_KEY=... 显式指定"
-        exit 1
-      }
-    else
-      echo "✗ 未找到 ${BINGO_SETTINGS}，请用 ANCHOR_UPSTREAM_KEY=... 指定"
-      exit 1
-    fi
+    echo "✗ 未设置 ANCHOR_UPSTREAM_KEY：请在 ${ENVFILE} 中配置（参考 .env.example）"
+    echo "  或先用环境变量 ANCHOR_UPSTREAM_KEY=... 指定"
+    exit 1
   fi
 
   mkdir -p "$RUNDIR"
   local env_args=(
     ANCHOR_UPSTREAM_KEY="$key"
-    ANCHOR_UPSTREAM_URL="${ANCHOR_UPSTREAM_URL:-$DEFAULT_UPSTREAM}"
     ANCHOR_PORT="${ANCHOR_PORT:-$DEFAULT_PORT}"
-    ANCHOR_PROMOTE_AFTER_FIRST=1
+    ANCHOR_PROMOTE_AFTER_FIRST="${ANCHOR_PROMOTE_AFTER_FIRST:-1}"
   )
-  if [ "${ANCHOR_DEBUG:-}" = "1" ]; then
-    env_args+=(ANCHOR_DEBUG=1)
+  if [ -n "${ANCHOR_UPSTREAM_URL:-}" ]; then
+    env_args+=(ANCHOR_UPSTREAM_URL="$ANCHOR_UPSTREAM_URL")
   fi
 
   echo "starting deepseek-anchor-gateway ..."
-  echo "  upstream: ${ANCHOR_UPSTREAM_URL:-$DEFAULT_UPSTREAM}"
+  echo "  upstream: ${ANCHOR_UPSTREAM_URL:-<server default>}"
   echo "  port:     ${ANCHOR_PORT:-$DEFAULT_PORT}"
-  echo "  mode:     promote-after-first"
+  echo "  mode:     promote-after-first=${ANCHOR_PROMOTE_AFTER_FIRST:-1}"
   echo "  log:      ${LOGFILE}"
 
   env "${env_args[@]}" node "$SERVER" >>"$LOGFILE" 2>&1 &
